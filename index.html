@@ -1,0 +1,472 @@
+<!DOCTYPE html>
+<html lang="sl">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, interactive-widget=resizes-content">
+  <meta name="theme-color" content="#161b20">
+  <title>Skrinja</title>
+  <style>
+    * { box-sizing: border-box; }
+    html, body { height: 100%; margin: 0; }
+    body { display: flex; flex-direction: column; height: 100dvh; background: #0f1215; color: #f2f4f6; font-family: system-ui, sans-serif; }
+    header { display: flex; align-items: center; gap: 8px; padding: 10px 14px; background: #161b20; }
+    header h1 { font-size: 18px; margin: 0; flex: 1; }
+    header button { width: auto; margin: 0; padding: 8px 12px; font-size: 18px; background: #2a3138; }
+    header button.active { background: #1c8a54; }
+    #panel { padding: 14px; background: #161b20; border-bottom: 1px solid #2a3138; max-height: 62dvh; overflow: auto; }
+    .camctl { position: absolute; right: 10px; bottom: 10px; display: flex; gap: 8px; z-index: 5; }
+    .camctl button { width: auto; margin: 0; padding: 8px 12px; font-size: 16px; background: rgba(22,27,32,.8); border: 1px solid #3a434b; border-radius: 10px; color: #f2f4f6; }
+    #camwrap { position: relative; flex: 1; min-height: 110px; background: #000; overflow: hidden; }
+    video { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: cover; }
+    #ping { position: absolute; width: 70px; height: 70px; margin: -35px 0 0 -35px; border: 3px solid #7ddba3; border-radius: 50%; opacity: 0; pointer-events: none; }
+    #ping.go { animation: pg .6s ease-out; }
+    @keyframes pg { from { opacity: 1; transform: scale(.4); } to { opacity: 0; transform: scale(1.3); } }
+    #camerr { position: absolute; inset: 0; display: flex; align-items: center; justify-content: center; padding: 20px; text-align: center; color: #ffb4ab; }
+    button { display: block; width: 100%; border: 0; border-radius: 12px; padding: 15px; margin-top: 10px; font-size: 18px; color: #fff; background: #1c8a54; }
+    button.red { background: #c2413b; }
+    button.gray { background: #46515c; }
+    input { width: 100%; font-size: 18px; padding: 12px; margin-top: 6px; color: #fff; background: #0f1215; border: 1px solid #46515c; border-radius: 10px; }
+    .row { display: flex; gap: 8px; align-items: stretch; }
+    .row input { margin-top: 0; flex: 1; }
+    .row button { width: auto; margin-top: 0; padding: 12px 18px; font-size: 16px; }
+    .hint { font-size: 16px; color: #aeb6bd; }
+    .ok { color: #7ddba3; font-weight: 600; }
+    .err { color: #ffb4ab; }
+    .muted { color: #aeb6bd; font-size: 14px; margin-top: 8px; }
+    .tag { display: inline-block; background: #2a3138; border-radius: 7px; padding: 3px 8px; font-size: 13px; }
+    .food { font-size: 22px; font-weight: 650; margin: 6px 0; }
+    [hidden] { display: none !important; }
+  </style>
+  <script src="https://cdn.jsdelivr.net/npm/jsqr@1.4.0/dist/jsQR.js"></script>
+</head>
+<body>
+  <header>
+    <h1>Skrinja</h1>
+    <button id="torch" hidden title="Lučka">🔦</button>
+    <button id="manual" title="Ročni vnos ID-ja">✏️</button>
+    <button id="sheet" title="Odpri tabelo (Trenutno)">📊</button>
+    <button id="cfg" title="Nastavitve">⚙</button>
+  </header>
+  <div id="panel"></div>
+  <div id="camwrap">
+    <video id="v" playsinline muted></video>
+    <div id="ping"></div>
+    <div class="camctl">
+      <button id="cam" hidden title="Zamenjaj kamero">🔄</button>
+      <button id="zoom" hidden title="Zoom">🔍 1×</button>
+    </div>
+    <div id="camerr" hidden></div>
+  </div>
+
+<script>
+  const $ = id => document.getElementById(id);
+  const esc = s => String(s == null ? '' : s).replace(/[&<>"']/g, c =>
+    ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+  const panel = $('panel'), video = $('v');
+
+  // ---------- nastavitve (povezava do Apps Script, shranjena v telefonu) ----------
+  let URL_API = '';
+  try { URL_API = localStorage.getItem('skrinja_url') || ''; } catch (e) {}
+  (function fromHash() {                      // dovoli povezavo oblike  https://…/#u=<url>
+    const m = /[#&]u=([^&]+)/.exec(location.hash);
+    if (!m) return;
+    try { URL_API = decodeURIComponent(m[1]); localStorage.setItem('skrinja_url', URL_API); } catch (e) {}
+    history.replaceState(null, '', location.pathname + location.search);
+  })();
+
+  // ---------- stanje ----------
+  let scanning = false;            // pripravljen na tap (ni odprta kartica)
+  let armed = null;                // {x, y, until}: tap je sprožil iskanje QR
+  let cur = null;                  // koda, ki je trenutno odprta
+  let last = null;                 // zadnje dejanje za razveljavitev
+  let imena = [];
+  let manualOpen = false;
+
+  function setManualActive(on) {
+    manualOpen = on;
+    $('manual').classList.toggle('active', on);
+  }
+
+  // ---------- API ----------
+  async function api(action, params) {
+    const u = new URL(URL_API);
+    u.searchParams.set('action', action);
+    Object.keys(params || {}).forEach(k => u.searchParams.set(k, params[k]));
+    u.searchParams.set('_', Date.now());
+    let r;
+    try {
+      r = await fetch(u.toString());
+    } catch (e) {
+      throw new Error('Brskalnik ne more do strežnika (' + e.message + '). Povezava se konča z …' + URL_API.slice(-25) +
+        ' . Pri Deploy mora biti »Execute as: Me« in »Who has access: Anyone«. Preveri tudi internet.');
+    }
+    let t = '', j;
+    try {
+      t = await r.text();
+      j = JSON.parse(t);
+    } catch (e) {
+      const kratko = t.replace(/<[^>]*>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 100);
+      throw new Error('Strežnik ni vrnil podatkov. Odgovor: »' + kratko + '«');
+    }
+    if (!j.ok) throw new Error(j.napaka || 'Napaka strežnika.');
+    return j.data;
+  }
+
+  // ---------- zasloni ----------
+  function idle(msg, cls) {
+    setManualActive(false);
+    scanning = true;
+    armed = null;
+    let h = '<div class="hint ' + (cls || '') + '" id="hint">' + esc(msg || 'Tapni na QR-kodo ali klikni ✏️.') + '</div>';
+    if (last) h += '<button class="gray" id="undoBtn">↩ Razveljavi: ' + esc(last.label) + '</button>';
+    panel.innerHTML = h;
+    const b = $('undoBtn'); if (b) b.onclick = undo;
+  }
+
+  function closeCard(msg, cls) { cur = null; idle(msg, cls); }
+
+  function busy(t) { setManualActive(false); scanning = false; armed = null; panel.innerHTML = '<div class="hint">' + esc(t) + '</div>'; }
+
+  function fail(e) {
+    setManualActive(false); scanning = false; armed = null;
+    panel.innerHTML = '<div class="err">' + esc(e && e.message ? e.message : e) + '</div><button class="gray" id="back">Nazaj</button>';
+    $('back').onclick = () => closeCard();
+  }
+
+  function render(d) {
+    cur = d;
+    if (!d.najden) {
+      panel.innerHTML = '<div class="err">Te kode ni v preglednici.</div><span class="tag">' + esc(d.id) + '</span><button class="gray" id="no">V redu</button>';
+      $('no').onclick = () => closeCard();
+      return;
+    }
+    const head = '<span class="tag">' + esc(d.id) + '</span>';
+    if (d.status === 'v skrinji') {
+      panel.innerHTML = head +
+        '<div class="muted">Trenutno v skrinji</div><div class="food">' + esc(d.ime) + '</div>' +
+        '<div class="muted">Dodano: ' + esc(d.vnos) + (d.dni != null ? ' · ' + d.dni + ' dni' : '') + '</div>' +
+        (d.opomba ? '<div class="muted">Opomba: ' + esc(d.opomba) + '</div>' : '') +
+        '<button class="red" id="out">Vzemi iz skrinje</button><button class="gray" id="cx">Prekliči</button>';
+      $('out').onclick = takeOut;
+      $('cx').onclick = () => closeCard();
+    } else {
+      panel.innerHTML = head +
+        '<input id="food" type="text" maxlength="120" list="imena" autocomplete="off" autocapitalize="sentences" placeholder="Kaj daješ v skrinjo?">' +
+        '<datalist id="imena">' + imena.slice(0, 100).map(i => '<option value="' + esc(i) + '">').join('') + '</datalist>' +
+        '<input id="note" type="text" maxlength="250" autocomplete="off" placeholder="Opomba (neobvezno)">' +
+        '<button id="in">Dodaj v skrinjo</button><button class="gray" id="cx">Prekliči</button>';
+      $('in').onclick = putIn;
+      $('cx').onclick = () => closeCard();
+      ['food', 'note'].forEach(id => $(id).addEventListener('keydown', ev => { if (ev.key === 'Enter') putIn(); }));
+      $('food').focus();
+    }
+  }
+
+  // ---------- ročni vnos ID-ja ----------
+  function normalizirajId(raw) {
+    const s = String(raw || '').trim().toUpperCase();
+    if (!s) return null;
+    if (/^\d+$/.test(s)) return 'S-' + s.padStart(4, '0');
+    const m = /^([A-Z])-?(\d+)$/.exec(s);
+    if (m) return m[1] + '-' + m[2].padStart(4, '0');
+    return s;
+  }
+
+  function openManual() {
+    if (!URL_API) { openCfg(); return; }
+    if (manualOpen) { closeCard(); return; }
+    setManualActive(true);
+    scanning = false;
+    armed = null;
+    cur = null;
+    panel.innerHTML =
+      '<div class="muted" style="margin-top:0;margin-bottom:6px">Ročni vnos številke nalepke (npr. 12 ali S-0012):</div>' +
+      '<div class="row">' +
+        '<input id="mid" type="text" inputmode="numeric" autocomplete="off" placeholder="Številka ali ID (npr. 12)">' +
+        '<button type="button" id="mgo">Odpri</button>' +
+      '</div>' +
+      '<button type="button" class="gray" id="mcx">Prekliči</button>';
+    const inp = $('mid');
+    const go = () => {
+      const id = normalizirajId(inp.value);
+      if (!id) { inp.focus(); return; }
+      onCode(id);
+    };
+    $('mgo').onclick = go;
+    $('mcx').onclick = () => closeCard();
+    inp.addEventListener('keydown', ev => { if (ev.key === 'Enter') go(); });
+    inp.focus();
+  }
+  $('manual').onclick = openManual;
+
+  // ---------- dejanja ----------
+  async function putIn() {
+    const ime = $('food').value.trim(), opomba = $('note').value.trim();
+    if (!ime) { $('food').focus(); return; }
+    const id = cur.id;
+    busy('Shranjujem…');
+    try {
+      await api('vnos', { id: id, ime: ime, opomba: opomba });
+      if (imena.indexOf(ime) < 0) imena.unshift(ime);
+      last = { id: id, kaj: 'vnos', label: ime };
+      closeCard('✔ Dodano: ' + ime, 'ok');
+    } catch (e) { fail(e); }
+  }
+
+  async function takeOut() {
+    const id = cur.id, ime = cur.ime;
+    busy('Shranjujem…');
+    try {
+      await api('izpis', { id: id });
+      last = { id: id, kaj: 'izpis', label: ime };
+      closeCard('✔ Vzeto ven: ' + ime, 'ok');
+    } catch (e) { fail(e); }
+  }
+
+  async function undo() {
+    if (!last) return;
+    const u = last;
+    busy('Razveljavljam…');
+    try {
+      await api('razveljavi', { id: u.id, kaj: u.kaj });
+      last = null;
+      idle('Razveljavljeno ↩', 'ok');
+    } catch (e) { fail(e); }
+  }
+
+  // ---------- povezava do tabele (list Trenutno) ----------
+  let SHEET_URL = '';
+  try { SHEET_URL = localStorage.getItem('skrinja_sheet') || ''; } catch (e) {}
+
+  async function loadSheetUrl() {
+    try {
+      const u = await api('tabela', {});
+      if (u) { SHEET_URL = u; try { localStorage.setItem('skrinja_sheet', u); } catch (e) {} }
+    } catch (e) {}
+  }
+
+  $('sheet').onclick = async () => {
+    if (!URL_API) { openCfg(); return; }
+    if (SHEET_URL) { window.open(SHEET_URL, '_blank'); return; }
+    await loadSheetUrl();
+    if (SHEET_URL) location.href = SHEET_URL;
+    else alert('Povezave do tabele ni bilo mogoče pridobiti. V Apps Script dodaj akcijo »tabela« in objavi novo različico.');
+  };
+
+  // ---------- nastavitve ----------
+  function openCfg() {
+    setManualActive(false);
+    scanning = false; armed = null;
+    panel.innerHTML = '<div class="muted">Povezava do Apps Script (konča se z /exec):</div>' +
+      '<input id="u" type="url" autocomplete="off" placeholder="https://script.google.com/macros/s/…/exec" value="' + esc(URL_API) + '">' +
+      '<button id="sv">Shrani in preveri</button>' +
+      (URL_API ? '<button class="gray" id="cx">Prekliči</button>' : '');
+    $('sv').onclick = async () => {
+      const u = $('u').value.trim();
+      if (!/^https:\/\/script\.google\.com\/.+\/exec$/.test(u)) { alert('To ni povezava, ki se konča z /exec.'); return; }
+      URL_API = u;
+      try { localStorage.setItem('skrinja_url', u); } catch (e) {}
+      busy('Preverjam povezavo…');
+      try { imena = await api('imena', {}); idle('Povezava deluje ✔', 'ok'); loadSheetUrl(); }
+      catch (e) { fail(e); }
+    };
+    const cx = $('cx'); if (cx) cx.onclick = () => idle();
+  }
+  $('cfg').onclick = openCfg;
+
+  // ---------- kamera ----------
+  let track = null, torchOn = false, detector = null;
+  try { if ('BarcodeDetector' in window) detector = new BarcodeDetector({ formats: ['qr_code'] }); } catch (e) { detector = null; }
+  const canvas = document.createElement('canvas');
+  const ctx = canvas.getContext('2d', { willReadFrequently: true });
+
+  let curStream = null, camList = [], zoomLevels = [], zoomIdx = 0;
+
+  async function refocus() {
+    if (!track) return;
+    let caps = {};
+    try { caps = track.getCapabilities ? track.getCapabilities() : {}; } catch (e) {}
+    const modes = caps.focusMode || [];
+    try {
+      if (modes.indexOf('single-shot') >= 0) await track.applyConstraints({ advanced: [{ focusMode: 'single-shot' }] });
+    } catch (e) {}
+    try {
+      // poskusi tudi, če telefon focusMode ne poroča (Samsung)
+      if (!modes.length || modes.indexOf('continuous') >= 0)
+        await track.applyConstraints({ advanced: [{ focusMode: 'continuous' }] });
+    } catch (e) {}
+  }
+
+  async function startCam(deviceId) {
+    if (curStream) curStream.getTracks().forEach(t => t.stop());
+    const mk = id => {
+      const v = { width: { ideal: 1920 }, height: { ideal: 1080 } };
+      if (id) v.deviceId = { exact: id }; else v.facingMode = { ideal: 'environment' };
+      return { video: v, audio: false };
+    };
+    let stream;
+    try { stream = await navigator.mediaDevices.getUserMedia(mk(deviceId)); }
+    catch (e) { if (!deviceId) throw e; stream = await navigator.mediaDevices.getUserMedia(mk(null)); }
+    curStream = stream;
+    video.srcObject = stream;
+    await video.play();
+    track = stream.getVideoTracks()[0];
+    torchOn = false;
+    let caps = {};
+    try { caps = track.getCapabilities ? track.getCapabilities() : {}; } catch (e) {}
+    $('torch').hidden = !caps.torch;
+    await refocus();
+
+    // zoom (2× ali 3× pomeni, da lahko držiš telefon dlje in je slika ostra)
+    zoomLevels = [];
+    if (caps.zoom) {
+      const lv = [caps.zoom.min || 1, 2, 3];
+      lv.forEach(z => { if (z >= caps.zoom.min && z <= caps.zoom.max && zoomLevels.indexOf(z) < 0) zoomLevels.push(z); });
+    }
+    zoomIdx = 0;
+    $('zoom').hidden = zoomLevels.length < 2;
+    $('zoom').textContent = '🔍 ' + (zoomLevels[0] || 1) + '×';
+
+    // seznam zadnjih kamer
+    try {
+      const devs = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput' && !/front|user|selfie|sprednja/i.test(d.label));
+      camList = devs;
+      $('cam').hidden = camList.length < 2;
+      const cur = track.getSettings ? track.getSettings().deviceId : null;
+      if (cur) { try { localStorage.setItem('skrinja_cam', cur); } catch (e) {} }
+    } catch (e) {}
+
+    try { if (navigator.wakeLock) navigator.wakeLock.request('screen'); } catch (e) {}
+  }
+
+  $('zoom').onclick = async ev => {
+    ev.stopPropagation();
+    if (!track || zoomLevels.length < 2) return;
+    zoomIdx = (zoomIdx + 1) % zoomLevels.length;
+    const z = zoomLevels[zoomIdx];
+    try { await track.applyConstraints({ advanced: [{ zoom: z }] }); } catch (e) {}
+    $('zoom').textContent = '🔍 ' + z + '×';
+    refocus();
+  };
+
+  $('cam').onclick = async ev => {
+    ev.stopPropagation();
+    if (camList.length < 2) return;
+    const cur = track && track.getSettings ? track.getSettings().deviceId : null;
+    let i = camList.findIndex(d => d.deviceId === cur);
+    i = (i + 1) % camList.length;
+    try { await startCam(camList[i].deviceId); } catch (e) {}
+  };
+
+  $('torch').onclick = async () => {
+    torchOn = !torchOn;
+    try { await track.applyConstraints({ advanced: [{ torch: torchOn }] }); } catch (e) { torchOn = false; }
+  };
+
+  // ---------- branje QR samo po tapu ----------
+  function izlusci(text) {
+    let m = /[?&]id=([A-Za-z0-9_-]+)/.exec(text || '');
+    if (m) return m[1].toUpperCase();
+    m = /^\s*([A-Za-z]-\d+)\s*$/.exec(text || '');
+    return m ? m[1].toUpperCase() : null;
+  }
+
+  // vse QR kode v kadru: [{text, cx, cy}] (koordinate slike videa)
+  async function detectAll() {
+    const out = [];
+    if (detector) {
+      const r = await detector.detect(video);
+      r.forEach(b => {
+        const pts = b.cornerPoints || [];
+        let cx, cy;
+        if (pts.length) {
+          cx = pts.reduce((s, p) => s + p.x, 0) / pts.length;
+          cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+        } else {
+          cx = b.boundingBox.x + b.boundingBox.width / 2;
+          cy = b.boundingBox.y + b.boundingBox.height / 2;
+        }
+        out.push({ text: b.rawValue, cx: cx, cy: cy });
+      });
+    } else if (window.jsQR && video.videoWidth) {
+      const w = 800, h = Math.round(video.videoHeight * w / video.videoWidth), k = video.videoWidth / w;
+      canvas.width = w; canvas.height = h;
+      ctx.drawImage(video, 0, 0, w, h);
+      const d = ctx.getImageData(0, 0, w, h);
+      const q = jsQR(d.data, w, h, { inversionAttempts: 'dontInvert' });
+      if (q) {
+        const l = q.location;
+        out.push({ text: q.data, cx: (l.topLeftCorner.x + l.bottomRightCorner.x) / 2 * k, cy: (l.topLeftCorner.y + l.bottomRightCorner.y) / 2 * k });
+      }
+    }
+    return out;
+  }
+
+  function ping(x, y) {
+    const p = $('ping');
+    p.style.left = x + 'px'; p.style.top = y + 'px';
+    p.classList.remove('go'); void p.offsetWidth; p.classList.add('go');
+  }
+
+  // tap na zaslon: 3 s išče QR in vzame tisto, ki je najbližje prstu
+  $('camwrap').addEventListener('click', ev => {
+    refocus();
+    if (!scanning || !video.videoWidth) return;
+    const rc = video.getBoundingClientRect();
+    const x = ev.clientX - rc.left, y = ev.clientY - rc.top;
+    ping(x, y);
+    const sc = Math.max(rc.width / video.videoWidth, rc.height / video.videoHeight);
+    const ox = (rc.width - video.videoWidth * sc) / 2, oy = (rc.height - video.videoHeight * sc) / 2;
+    armed = { x: (x - ox) / sc, y: (y - oy) / sc, until: Date.now() + 3000 };
+    const hh = $('hint');
+    if (hh) { hh.className = 'hint'; hh.textContent = 'Berem …'; }
+  });
+
+  async function onCode(text) {
+    const id = izlusci(text);
+    if (!id) return;
+    if (navigator.vibrate) navigator.vibrate(50);
+    busy('Berem ' + id + '…');
+    try { render(await api('info', { id: id })); } catch (e) { fail(e); }
+  }
+
+  async function tick() {
+    if (armed && scanning && video.readyState >= 2) {
+      if (Date.now() > armed.until) {
+        idle('QR ni najden. Približaj kamero in tapni znova.', 'err');
+      } else {
+        let list = [];
+        try { list = (await detectAll()).filter(c => izlusci(c.text)); } catch (e) {}
+        if (list.length && armed) {
+          const a = armed;
+          list.sort((p, q) => ((p.cx - a.x) ** 2 + (p.cy - a.y) ** 2) - ((q.cx - a.x) ** 2 + (q.cy - a.y) ** 2));
+          armed = null;
+          await onCode(list[0].text);
+        }
+      }
+    }
+    setTimeout(tick, 130);
+  }
+
+  // ---------- zagon ----------
+  (async function init() {
+    if (!URL_API) openCfg();
+    else {
+      idle();
+      try { imena = await api('imena', {}); } catch (e) {}
+      loadSheetUrl();
+    }
+    try {
+      let saved = null;
+      try { saved = localStorage.getItem('skrinja_cam'); } catch (e) {}
+      await startCam(saved);
+      tick();
+    } catch (e) {
+      const el = $('camerr');
+      el.hidden = false;
+      el.textContent = 'Kamere ni mogoče zagnati. Dovoli dostop do kamere za to stran (ključavnica ob naslovu) in osveži.';
+    }
+  })();
+</script>
+</body>
+</html>
